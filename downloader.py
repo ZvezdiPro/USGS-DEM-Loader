@@ -19,8 +19,29 @@ from urllib.request import (
 from qgis.PyQt.QtCore import QThread, pyqtSignal # type: ignore
 
 
+LIDAR_RASTER_DATASET = (
+    "Original Product Resolution (OPR) Digital Elevation Model (DEM)"
+)
+RASTER_PRODUCT_FORMATS = frozenset(
+    ("ascii", "bil", "bip", "bsq", "geotiff", "gridfloat", "img", "tiff")
+)
+RASTER_FILE_EXTENSIONS = (
+    ".asc",
+    ".bil",
+    ".bip",
+    ".bsq",
+    ".flt",
+    ".img",
+    ".tif",
+    ".tiff",
+)
+
 DEM_PRODUCTS = (
-    ("1 meter DEM (about 1 m)", "Digital Elevation Model (DEM) 1 meter", "GeoTIFF"),
+    (
+        "1 meter DEM",
+        "Digital Elevation Model (DEM) 1 meter",
+        "GeoTIFF"
+    ),
     (
         "1/9 arc-second DEM (about 3 m)",
         "National Elevation Dataset (NED) 1/9 arc-second",
@@ -35,6 +56,11 @@ DEM_PRODUCTS = (
         "1 arc-second DEM (about 30 m)",
         "National Elevation Dataset (NED) 1 arc-second",
         "GeoTIFF",
+    ),
+    (
+        "LiDAR source DEM (raster)",
+        LIDAR_RASTER_DATASET,
+        None,
     ),
 )
 DEM_PRODUCT_DETAILS = {
@@ -211,32 +237,59 @@ class DEMDownloadWorker(QThread):
                 time.sleep(0.2)
 
     def _find_products(self):
-        # Query the USGS API for every DEM product intersecting the requested bounds.
+        # Query the USGS API for every selected elevation product in the bounds.
         products = []
         offset = 0
         while True:
             if self.isInterruptionRequested():
                 raise RuntimeError("The download was interrupted.")
-            query = urlencode(
-                {
-                    "datasets": self.dataset,
-                    "bbox": ",".join(str(value) for value in self.bounds),
-                    "prodFormats": self.product_format,
-                    "max": 1000,
-                    "offset": offset,
-                }
-            )
+            parameters = {
+                "datasets": self.dataset,
+                "bbox": ",".join(str(value) for value in self.bounds),
+                "max": 1000,
+                "offset": offset,
+            }
+            if self.product_format:
+                parameters["prodFormats"] = self.product_format
+            query = urlencode(parameters)
             with _open_https("{}?{}".format(self.API_URL, query)) as response:
                 data = json.loads(response.read().decode("utf-8"))
 
-            page = data.get("items", [])
+            response_page = data.get("items", [])
+            page = response_page
+            if self.dataset == LIDAR_RASTER_DATASET:
+                page = [
+                    product
+                    for product in page
+                    if self._is_raster_product(product)
+                ]
             products.extend(page)
             total = int(data.get("total", len(products)))
-            if offset + len(page) >= total:
+            if offset + len(response_page) >= total:
                 return products
-            if not page:
+            if not response_page:
                 raise RuntimeError("The USGS API returned an incomplete result page.")
-            offset += len(page)
+            offset += len(response_page)
+
+    @staticmethod
+    def _is_raster_product(product):
+        # Exclude point-cloud products and accept only raster downloads.
+        product_format = str(product.get("format") or "").strip().lower()
+        format_tokens = {
+            token.strip()
+            for token in product_format.replace("/", ",").split(",")
+        }
+        if (
+            format_tokens.intersection(("las", "laz"))
+            or not format_tokens.intersection(RASTER_PRODUCT_FORMATS)
+        ):
+            return False
+
+        url = product.get("downloadURL")
+        if not url:
+            return False
+        extension = os.path.splitext(urlparse(url).path)[1].lower()
+        return extension in RASTER_FILE_EXTENSIONS + (".zip",)
 
     def _download_tile(self, url, work_dir, index):
         # Download one DEM tile into the temporary working directory.
@@ -289,7 +342,7 @@ class DEMDownloadWorker(QThread):
             raster_paths.extend(
                 os.path.join(root, filename)
                 for filename in filenames
-                if filename.lower().endswith((".img", ".tif", ".tiff"))
+                if filename.lower().endswith(RASTER_FILE_EXTENSIONS)
             )
         if not raster_paths:
             raise RuntimeError(

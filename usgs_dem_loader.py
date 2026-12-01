@@ -38,6 +38,7 @@ from qgis.core import ( # type: ignore
     QgsRectangle,
     QgsVectorFileWriter,
     QgsVectorLayer,
+    QgsWkbTypes,
 )
 from qgis.gui import QgsFileWidget, QgsMapTool, QgsRubberBand # type: ignore
 
@@ -86,7 +87,7 @@ class AreaSelectionDialog(QDialog):
 
         layout = QVBoxLayout(self)
         prompt = QLabel(
-            "Choose a DEM Elevation Product and download area. Use the canvas "
+            "Choose an Elevation Product and download area. Use the canvas "
             "extent, draw a rectangle, or select a polygon layer as the "
             "boundary. Coverage depends on the selected product and area."
         )
@@ -95,7 +96,7 @@ class AreaSelectionDialog(QDialog):
         product_layout = QVBoxLayout()
         product_layout.setContentsMargins(0, 0, 0, 0)
         product_layout.setSpacing(0)
-        product_layout.addWidget(QLabel("DEM Elevation Product:"))
+        product_layout.addWidget(QLabel("Elevation Product:"))
         self.elevation_product_combo = QComboBox()
         for label, dataset, _ in DEM_PRODUCTS:
             self.elevation_product_combo.addItem(label, dataset)
@@ -203,7 +204,7 @@ class LargeRasterSettingsDialog(QDialog):
             )
         self.default_dem_combo.setCurrentIndex(selected_product_index)
         default_product_form.addRow(
-            "Default DEM Elevation Product:", self.default_dem_combo
+            "Default Elevation Product:", self.default_dem_combo
         )
         layout.addLayout(default_product_form)
 
@@ -277,7 +278,7 @@ class RectangleSelectionTool(QgsMapTool):
         # Initialize the map tool used to draw and select a rectangular area.
         super().__init__(canvas)
         self.canvas = canvas
-        self.rubber_band = QgsRubberBand(canvas, Qgis.GeometryType.Polygon)
+        self.rubber_band = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
         self.rubber_band.setColor(QColor(45, 115, 210))
         self.rubber_band.setFillColor(QColor(45, 115, 210, 45))
         self.rubber_band.setWidth(2)
@@ -289,7 +290,7 @@ class RectangleSelectionTool(QgsMapTool):
             self.start_point = self.canvas.getCoordinateTransform().toMapCoordinates(
                 event.pos()
             )
-            self.rubber_band.reset(Qgis.GeometryType.Polygon)
+            self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
 
     def canvasMoveEvent(self, event):
         # Update the rubber-band rectangle as the pointer moves.
@@ -309,7 +310,7 @@ class RectangleSelectionTool(QgsMapTool):
         end_point = self.canvas.getCoordinateTransform().toMapCoordinates(event.pos())
         rectangle = QgsRectangle(self.start_point, end_point)
         self.start_point = None
-        self.rubber_band.reset(Qgis.GeometryType.Polygon)
+        self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
         if rectangle.isEmpty():
             return
 
@@ -331,7 +332,7 @@ class RectangleSelectionTool(QgsMapTool):
     def deactivate(self):
         # Clear the in-progress selection when the map tool is deactivated.
         self.start_point = None
-        self.rubber_band.reset(Qgis.GeometryType.Polygon)
+        self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
         super().deactivate()
 
 
@@ -356,6 +357,8 @@ class USGSDEMPlugin(QObject):
         self.settings = QSettings()
         self.dialog = None
         self._last_default_output_path = None
+        self._custom_output_base_path = None
+        self._last_custom_output_path = None
         self.selection_tool = None
         self.previous_map_tool = None
         self.worker = None
@@ -518,7 +521,7 @@ class USGSDEMPlugin(QObject):
             for layer in QgsProject.instance().mapLayers().values()
             if isinstance(layer, QgsVectorLayer)
             and layer.isValid()
-            and layer.geometryType() == Qgis.GeometryType.Polygon
+            and layer.geometryType() == QgsWkbTypes.PolygonGeometry
         ]
         for layer in polygon_layers:
             combo.addItem(layer.name(), layer.id())
@@ -755,17 +758,55 @@ class USGSDEMPlugin(QObject):
         if extension.lower() not in (".tif", ".tiff"):
             configured_path = os.path.splitext(configured_path)[0] + ".tif"
 
+        if use_default_path:
+            self._custom_output_base_path = None
+            self._last_custom_output_path = None
+        else:
+            current_path = os.path.normcase(os.path.abspath(configured_path))
+            last_custom_path = (
+                os.path.normcase(os.path.abspath(self._last_custom_output_path))
+                if self._last_custom_output_path is not None
+                else None
+            )
+            if current_path == last_custom_path:
+                configured_path = self._custom_output_base_path
+            else:
+                self._custom_output_base_path = configured_path
+                self._last_custom_output_path = None
+
         output_folder = os.path.dirname(configured_path)
         os.makedirs(output_folder, exist_ok=True)
         output_path = os.path.join(output_folder, os.path.basename(configured_path))
         while use_default_path and os.path.exists(output_path):
             output_path = self._default_output_path()
+        if not use_default_path:
+            if os.path.exists(output_path):
+                output_path = self._timestamped_output_path(output_path)
+                self._last_custom_output_path = output_path
+            else:
+                self._last_custom_output_path = None
         if use_default_path:
             self._last_default_output_path = output_path
         else:
             self._last_default_output_path = None
         self.dialog.output_file_widget.setFilePath(output_path)
         return output_path
+
+    @staticmethod
+    def _timestamped_output_path(output_path):
+        output_folder = os.path.dirname(output_path)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        candidate = os.path.join(
+            output_folder, "USGS_3DEP_DEM_{}.tif".format(timestamp)
+        )
+        suffix = 1
+        while os.path.exists(candidate):
+            candidate = os.path.join(
+                output_folder,
+                "USGS_3DEP_DEM_{}_{}.tif".format(timestamp, suffix),
+            )
+            suffix += 1
+        return candidate
 
     def _default_output_path(self):
         # Generate a timestamped GeoTIFF path in the plugin's download folder.
@@ -906,6 +947,7 @@ class USGSDEMPlugin(QObject):
     def _close_progress(self):
         # Close the progress dialog and release the finished worker.
         if self.progress_dialog is not None:
+            self.progress_dialog.close_confirmation_callback = None
             self.progress_dialog.close()
             self.progress_dialog.deleteLater()
             self.progress_dialog = None
