@@ -1,11 +1,16 @@
 import gc
 import json
+import math
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import zipfile
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from threading import Event
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import (
     HTTPDefaultErrorHandler,
@@ -22,6 +27,9 @@ from qgis.PyQt.QtCore import QThread, pyqtSignal # type: ignore
 LIDAR_RASTER_DATASET = (
     "Original Product Resolution (OPR) Digital Elevation Model (DEM)"
 )
+LIDAR_POINT_CLOUD_DATASET = "Lidar Point Cloud (LPC)"
+LIDAR_LAZ_PRODUCT = "Lidar Point Cloud (LPC) - LAZ"
+POINT_CLOUD_FORMATS = frozenset(("laz",))
 RASTER_PRODUCT_FORMATS = frozenset(
     ("ascii", "bil", "bip", "bsq", "geotiff", "gridfloat", "img", "tiff")
 )
@@ -62,15 +70,59 @@ DEM_PRODUCTS = (
         LIDAR_RASTER_DATASET,
         None,
     ),
+    (
+        "LiDAR point cloud (LAZ, compressed)",
+        LIDAR_LAZ_PRODUCT,
+        "LAZ",
+    ),
 )
 DEM_PRODUCT_DETAILS = {
-    dataset: (label, product_format)
+    dataset: (
+        label,
+        LIDAR_POINT_CLOUD_DATASET
+        if dataset == LIDAR_LAZ_PRODUCT
+        else dataset,
+        product_format,
+    )
     for label, dataset, product_format in DEM_PRODUCTS
 }
 DEFAULT_DEM_DATASET = DEM_PRODUCTS[0][1]
+MAX_HTTP_429_RETRIES = 3
 
 
-def _open_https(url, timeout=60):
+def _retry_after_seconds(error, retry_number):
+    headers = getattr(error, "headers", None)
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    if retry_after:
+        try:
+            retry_delay = float(retry_after)
+            if math.isfinite(retry_delay):
+                return max(0, retry_delay)
+        except ValueError:
+            pass
+        try:
+            retry_time = parsedate_to_datetime(retry_after)
+            return max(
+                0,
+                (retry_time - datetime.now(retry_time.tzinfo)).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return 2 ** retry_number
+
+
+def _wait_for_retry(delay, interruption_requested):
+    deadline = time.monotonic() + delay
+    while True:
+        if interruption_requested is not None and interruption_requested():
+            raise RuntimeError("The download was interrupted.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.25))
+
+
+def _open_https(url, timeout=60, interruption_requested=None):
     parsed_url = urlparse(url)
     if (
         parsed_url.scheme.lower() != "https"
@@ -86,7 +138,17 @@ def _open_https(url, timeout=60):
     opener.add_handler(HTTPRedirectHandler())
     opener.add_handler(HTTPErrorProcessor())
     request = Request(url, headers={"User-Agent": "USGS-3DEP-QGIS-Plugin"})
-    return opener.open(request, timeout=timeout)
+    for retry_number in range(MAX_HTTP_429_RETRIES + 1):
+        if interruption_requested is not None and interruption_requested():
+            raise RuntimeError("The download was interrupted.")
+        try:
+            return opener.open(request, timeout=timeout)
+        except HTTPError as error:
+            if error.code != 429 or retry_number == MAX_HTTP_429_RETRIES:
+                raise
+            delay = _retry_after_seconds(error, retry_number)
+            error.close()
+            _wait_for_retry(delay, interruption_requested)
 
 
 class DEMDownloadWorker(QThread):
@@ -113,7 +175,7 @@ class DEMDownloadWorker(QThread):
         download_warning_threshold_bytes=3_000_000_000,
         dataset=DEFAULT_DEM_DATASET,
     ):
-        # Initialize a worker for downloading DEM tiles within geographic bounds.
+        # Initialize a worker for downloading elevation data within geographic bounds.
         super().__init__(parent)
         if dataset not in DEM_PRODUCT_DETAILS:
             raise ValueError("Unsupported USGS 3DEP elevation product.")
@@ -121,7 +183,15 @@ class DEMDownloadWorker(QThread):
         self.output_path = output_path
         self.cutline_path = cutline_path
         self.dataset = dataset
-        self.product_label, self.product_format = DEM_PRODUCT_DETAILS[dataset]
+        (
+            self.product_label,
+            self.api_dataset,
+            self.product_format,
+        ) = DEM_PRODUCT_DETAILS[dataset]
+        self.is_point_cloud = (
+            (self.product_format or "").lower() in POINT_CLOUD_FORMATS
+        )
+        self._point_cloud_output_created = False
         self.download_warning_enabled = download_warning_enabled
         self.download_warning_threshold_bytes = download_warning_threshold_bytes
         self._download_approval_event = Event()
@@ -132,9 +202,12 @@ class DEMDownloadWorker(QThread):
         self._download_approval_event.set()
 
     def run(self):
-        # Fetch matching tiles, mosaic them, and emit completion or failure signals.
+        # Fetch matching tiles and emit completion or failure signals.
         work_dir = None
         try:
+            pdal_executable = (
+                self._pdal_executable() if self.is_point_cloud else None
+            )
             products = self._find_products()
             products = [product for product in products if product.get("downloadURL")]
             if not products:
@@ -167,23 +240,48 @@ class DEMDownloadWorker(QThread):
                 if self.isInterruptionRequested():
                     raise RuntimeError("The download was interrupted.")
                 url = product.get("downloadURL")
-                tile_paths.extend(self._download_tile(url, work_dir, index))
+                downloaded_paths = self._download_tile(url, work_dir, index)
+                if self.is_point_cloud:
+                    for downloaded_path in downloaded_paths:
+                        clipped_path = self._clip_point_cloud_tile(
+                            downloaded_path,
+                            work_dir,
+                            index,
+                            pdal_executable,
+                        )
+                        os.remove(downloaded_path)
+                        if clipped_path is not None:
+                            tile_paths.append(clipped_path)
+                else:
+                    tile_paths.extend(downloaded_paths)
                 self.progressChanged.emit(
                     index,
                     total,
-                    "Downloaded tile {} of {}.".format(index, total),
+                    "{} tile {} of {}.".format(
+                        "Downloaded and clipped"
+                        if self.is_point_cloud
+                        else "Downloaded",
+                        index,
+                        total,
+                    ),
                 )
 
             if not tile_paths:
-                raise RuntimeError(
-                    "USGS returned DEM records without downloadable raster files."
-                )
+                if self.is_point_cloud:
+                    raise RuntimeError(
+                        "No LiDAR points from the downloaded tiles fall inside "
+                        "the selected area."
+                    )
+                raise RuntimeError("USGS returned records without downloadable files.")
             if self.isInterruptionRequested():
                 raise RuntimeError("The download was interrupted.")
-            self._mosaic(tile_paths)
-            if self.isInterruptionRequested():
-                raise RuntimeError("The download was interrupted.")
-            output_size = os.path.getsize(self.output_path)
+            if self.is_point_cloud:
+                output_size = self._save_point_cloud_tiles(tile_paths)
+            else:
+                self._mosaic(tile_paths)
+                if self.isInterruptionRequested():
+                    raise RuntimeError("The download was interrupted.")
+                output_size = os.path.getsize(self.output_path)
         except Exception as error:
             cleanup_errors = []
             if work_dir is not None:
@@ -194,7 +292,20 @@ class DEMDownloadWorker(QThread):
                             cleanup_error
                         )
                     )
-            if os.path.exists(self.output_path):
+            if self.is_point_cloud:
+                if (
+                    self._point_cloud_output_created
+                    and os.path.isdir(self.output_path)
+                ):
+                    try:
+                        shutil.rmtree(self.output_path)
+                    except OSError as cleanup_error:
+                        error = RuntimeError(
+                            "{}; could not remove the partial output: {}".format(
+                                error, cleanup_error
+                            )
+                        )
+            elif os.path.exists(self.output_path):
                 try:
                     os.remove(self.output_path)
                 except OSError as cleanup_error:
@@ -214,12 +325,12 @@ class DEMDownloadWorker(QThread):
             cleanup_error = self._cleanup_work_dir(work_dir)
             if cleanup_error is not None:
                 self.cleanupWarning.emit(
-                    "DEM was created successfully, but temporary files could not "
+                    "The download completed successfully, but temporary files could not "
                     "be removed from '{}': {}".format(work_dir, cleanup_error)
                 )
 
         self.progressChanged.emit(
-            total, total, "Finalizing the completed DEM..."
+            total, total, "Finalizing downloaded data..."
         )
         self.completed.emit(self.output_path, output_size)
 
@@ -244,7 +355,7 @@ class DEMDownloadWorker(QThread):
             if self.isInterruptionRequested():
                 raise RuntimeError("The download was interrupted.")
             parameters = {
-                "datasets": self.dataset,
+                "datasets": self.api_dataset,
                 "bbox": ",".join(str(value) for value in self.bounds),
                 "max": 1000,
                 "offset": offset,
@@ -252,16 +363,27 @@ class DEMDownloadWorker(QThread):
             if self.product_format:
                 parameters["prodFormats"] = self.product_format
             query = urlencode(parameters)
-            with _open_https("{}?{}".format(self.API_URL, query)) as response:
+            with _open_https(
+                "{}?{}".format(self.API_URL, query),
+                interruption_requested=self.isInterruptionRequested,
+            ) as response:
                 data = json.loads(response.read().decode("utf-8"))
 
             response_page = data.get("items", [])
             page = response_page
-            if self.dataset == LIDAR_RASTER_DATASET:
+            if self.api_dataset == LIDAR_RASTER_DATASET:
                 page = [
                     product
                     for product in page
                     if self._is_raster_product(product)
+                ]
+            elif self.is_point_cloud:
+                page = [
+                    product
+                    for product in page
+                    if self._is_point_cloud_product(
+                        product, self.product_format
+                    )
                 ]
             products.extend(page)
             total = int(data.get("total", len(products)))
@@ -291,13 +413,208 @@ class DEMDownloadWorker(QThread):
         extension = os.path.splitext(urlparse(url).path)[1].lower()
         return extension in RASTER_FILE_EXTENSIONS + (".zip",)
 
+    @staticmethod
+    def _is_point_cloud_product(product, product_format):
+        # Accept only the requested point-cloud format and matching file extension.
+        format_value = str(product.get("format") or "").strip().lower()
+        if format_value != product_format.lower():
+            return False
+
+        url = product.get("downloadURL")
+        if not url:
+            return False
+        extension = os.path.splitext(urlparse(url).path)[1].lower()
+        return extension == ".{}".format(product_format.lower())
+
+    @staticmethod
+    def _pdal_executable():
+        executable = shutil.which("pdal")
+        if executable:
+            return executable
+
+        executable_name = "pdal.exe" if os.name == "nt" else "pdal"
+        prefixes = (
+            os.environ.get("QGIS_PREFIX_PATH"),
+            os.environ.get("OSGEO4W_ROOT"),
+        )
+        for prefix in prefixes:
+            if not prefix:
+                continue
+            prefix_path = os.path.abspath(prefix)
+            candidates = (
+                os.path.join(prefix_path, "bin", executable_name),
+                os.path.abspath(
+                    os.path.join(
+                        prefix_path, os.pardir, os.pardir, "bin", executable_name
+                    )
+                ),
+            )
+            for candidate in candidates:
+                if os.path.isfile(candidate):
+                    return candidate
+
+        raise RuntimeError(
+            "PDAL is required to clip LiDAR data, but its command-line tool "
+            "could not be found in the QGIS installation."
+        )
+
+    def _clip_point_cloud_tile(
+        self, tile_path, work_dir, index, pdal_executable
+    ):
+        clipped_dir = os.path.join(work_dir, "clipped")
+        os.makedirs(clipped_dir, exist_ok=True)
+        clipped_path = os.path.join(
+            clipped_dir, os.path.basename(tile_path)
+        )
+        pipeline_path = os.path.join(
+            clipped_dir, "clip_{}.json".format(index)
+        )
+        log_path = os.path.join(clipped_dir, "clip_{}.log".format(index))
+        pipeline = [
+            {"type": "readers.las", "filename": tile_path},
+            {
+                "type": "filters.crop",
+                "bounds": "([{},{}],[{},{}])".format(
+                    self.bounds[0],
+                    self.bounds[2],
+                    self.bounds[1],
+                    self.bounds[3],
+                ),
+                "a_srs": "EPSG:4326",
+            },
+        ]
+        if self.cutline_path is not None:
+            pipeline.append(
+                {
+                    "type": "filters.crop",
+                    "ogr": {
+                        "type": "ogr",
+                        "datasource": self.cutline_path,
+                    },
+                    "a_srs": "EPSG:4326",
+                }
+            )
+        pipeline.append(
+            {
+                "type": "writers.las",
+                "filename": clipped_path,
+                "compression": self.product_format.lower() == "laz",
+                "forward": "all",
+            }
+        )
+        with open(pipeline_path, "w", encoding="utf-8") as pipeline_file:
+            json.dump(pipeline, pipeline_file)
+
+        with open(log_path, "wb") as log_file:
+            try:
+                process = subprocess.Popen(
+                    [pdal_executable, "pipeline", pipeline_path],
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
+            except OSError as error:
+                raise RuntimeError(
+                    "Could not start PDAL to clip LiDAR tile '{}': {}".format(
+                        os.path.basename(tile_path), error
+                    )
+                )
+
+            while process.poll() is None:
+                if self.isInterruptionRequested():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    raise RuntimeError("The download was interrupted.")
+                time.sleep(0.1)
+
+        if process.returncode != 0:
+            with open(log_path, "rb") as log_file:
+                details = log_file.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                "PDAL could not clip LiDAR tile '{}': {}".format(
+                    os.path.basename(tile_path),
+                    details or "process exited with code {}".format(
+                        process.returncode
+                    ),
+                )
+            )
+
+        if not os.path.isfile(clipped_path):
+            raise RuntimeError(
+                "PDAL did not create the clipped LiDAR tile '{}'."
+                .format(os.path.basename(tile_path))
+            )
+
+        result = subprocess.run(
+            [pdal_executable, "info", "--summary", clipped_path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Could not validate clipped LiDAR tile '{}': {}".format(
+                    os.path.basename(tile_path),
+                    result.stderr.strip()
+                    or "PDAL exited with code {}".format(result.returncode),
+                )
+            )
+        summary = json.loads(result.stdout).get("summary", {})
+        metadata = summary.get("metadata")
+        point_count = (
+            metadata.get("count") if isinstance(metadata, dict) else None
+        )
+        if point_count is None:
+            point_count = summary.get("num_points")
+        if point_count is None:
+            raise RuntimeError(
+                "PDAL did not report a point count for clipped LiDAR tile '{}'."
+                .format(os.path.basename(tile_path))
+            )
+        if int(point_count) == 0:
+            os.remove(clipped_path)
+            return None
+        return clipped_path
+
+    def _save_point_cloud_tiles(self, tile_paths):
+        if self.isInterruptionRequested():
+            raise RuntimeError("The download was interrupted.")
+        os.makedirs(self.output_path, exist_ok=False)
+        self._point_cloud_output_created = True
+        total_size = 0
+        for tile_path in tile_paths:
+            if self.isInterruptionRequested():
+                raise RuntimeError("The download was interrupted.")
+            filename = os.path.basename(tile_path).partition("_")[2]
+            if not filename:
+                filename = os.path.basename(tile_path)
+            destination = os.path.join(self.output_path, filename)
+            if os.path.exists(destination):
+                root, extension = os.path.splitext(filename)
+                suffix = 2
+                while os.path.exists(destination):
+                    destination = os.path.join(
+                        self.output_path,
+                        "{}_{}{}".format(root, suffix, extension),
+                    )
+                    suffix += 1
+            shutil.move(tile_path, destination)
+            total_size += os.path.getsize(destination)
+        return total_size
+
     def _download_tile(self, url, work_dir, index):
         # Download one DEM tile into the temporary working directory.
         filename = os.path.basename(urlparse(url).path)
         if not filename:
             filename = "tile_{}.tif".format(index)
         destination = os.path.join(work_dir, "{}_{}".format(index, filename))
-        with _open_https(url) as response, open(destination, "wb") as target:
+        with _open_https(
+            url,
+            interruption_requested=self.isInterruptionRequested,
+        ) as response, open(destination, "wb") as target:
             while True:
                 if self.isInterruptionRequested():
                     raise RuntimeError("The download was interrupted.")

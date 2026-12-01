@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 from datetime import datetime
 
@@ -33,6 +34,7 @@ from qgis.core import ( # type: ignore
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsGeometry,
+    QgsPointCloudLayer,
     QgsProject,
     QgsRasterLayer,
     QgsRectangle,
@@ -42,7 +44,13 @@ from qgis.core import ( # type: ignore
 )
 from qgis.gui import QgsFileWidget, QgsMapTool, QgsRubberBand # type: ignore
 
-from .downloader import DEFAULT_DEM_DATASET, DEM_PRODUCTS, DEMDownloadWorker
+from .downloader import (
+    DEFAULT_DEM_DATASET,
+    DEM_PRODUCTS,
+    DEM_PRODUCT_DETAILS,
+    DEMDownloadWorker,
+    POINT_CLOUD_FORMATS,
+)
 
 
 PLUGIN_NAME = "USGS DEM Downloader"
@@ -114,13 +122,21 @@ class AreaSelectionDialog(QDialog):
         output_path_layout = QVBoxLayout()
         output_path_layout.setContentsMargins(0, 0, 0, 0)
         output_path_layout.setSpacing(0)
-        output_path_layout.addWidget(QLabel("Output DEM raster:"))
+        self.output_path_label = QLabel()
+        output_path_layout.addWidget(self.output_path_label)
         self.output_file_widget = QgsFileWidget()
         self.output_file_widget.setStorageMode(QgsFileWidget.StorageMode.SaveFile)
         self.output_file_widget.setDialogTitle("Select Output DEM Raster")
         self.output_file_widget.setFilter("GeoTIFF (*.tif *.tiff)")
         self.output_file_widget.setDefaultRoot(os.path.dirname(default_output_path))
         self.output_file_widget.setFilePath(default_output_path)
+        self._raster_output_path = default_output_path
+        self._point_cloud_output_dir = os.path.dirname(default_output_path)
+        self._point_cloud_mode = False
+        self.elevation_product_combo.currentIndexChanged.connect(
+            self._update_output_widget
+        )
+        self._update_output_widget()
         output_path_layout.addWidget(self.output_file_widget)
         layout.addLayout(output_path_layout)
         polygon_layer_layout = QVBoxLayout()
@@ -151,6 +167,49 @@ class AreaSelectionDialog(QDialog):
         layout.addWidget(self.status_label)
         self.close_button.clicked.connect(self.close)
         self.close_confirmation_callback = None
+
+    def _update_output_widget(self):
+        product = self.elevation_product_combo.currentData()
+        product_format = (DEM_PRODUCT_DETAILS[product][2] or "").lower()
+        point_cloud_mode = product_format in POINT_CLOUD_FORMATS
+        if point_cloud_mode == self._point_cloud_mode:
+            return
+
+        current_path = self.output_file_widget.filePath().strip()
+        if point_cloud_mode:
+            self._raster_output_path = current_path or self._raster_output_path
+            self._point_cloud_output_dir = (
+                os.path.dirname(self._raster_output_path)
+                or self._point_cloud_output_dir
+            )
+            self.output_path_label.setText("Output LiDAR point-cloud folder:")
+            self.output_file_widget.setStorageMode(
+                QgsFileWidget.StorageMode.GetDirectory
+            )
+            self.output_file_widget.setDialogTitle(
+                "Select Output LiDAR Point-Cloud Folder"
+            )
+            self.output_file_widget.setFilter("")
+            self.output_file_widget.setDefaultRoot(self._point_cloud_output_dir)
+            self.output_file_widget.setFilePath(self._point_cloud_output_dir)
+        else:
+            if current_path:
+                self._point_cloud_output_dir = current_path
+            self._raster_output_path = os.path.join(
+                self._point_cloud_output_dir,
+                os.path.basename(self._raster_output_path),
+            )
+            self.output_path_label.setText("Output DEM raster:")
+            self.output_file_widget.setStorageMode(
+                QgsFileWidget.StorageMode.SaveFile
+            )
+            self.output_file_widget.setDialogTitle("Select Output DEM Raster")
+            self.output_file_widget.setFilter("GeoTIFF (*.tif *.tiff)")
+            self.output_file_widget.setDefaultRoot(
+                os.path.dirname(self._raster_output_path)
+            )
+            self.output_file_widget.setFilePath(self._raster_output_path)
+        self._point_cloud_mode = point_cloud_mode
 
     def closeEvent(self, event):
         if (
@@ -535,7 +594,7 @@ class USGSDEMPlugin(QObject):
             combo.addItem("No polygon layers available")
 
     def download_polygon_layer(self):
-        # Query the selected layer's extent and use its features as a raster cutline.
+        # Query the layer's extent and use its features as a download cutline.
         if self.worker is not None and self.worker.isRunning():
             return
         layer_id = self.dialog.polygon_layer_combo.currentData()
@@ -563,6 +622,11 @@ class USGSDEMPlugin(QObject):
             cutline_path = os.path.join(self._mask_temp_dir.name, "mask.geojson")
             options = QgsVectorFileWriter.SaveVectorOptions()
             options.driverName = "GeoJSON"
+            options.ct = QgsCoordinateTransform(
+                layer.crs(),
+                QgsCoordinateReferenceSystem("EPSG:4326"),
+                QgsProject.instance(),
+            )
             result = QgsVectorFileWriter.writeAsVectorFormatV3(
                 layer,
                 cutline_path,
@@ -626,14 +690,14 @@ class USGSDEMPlugin(QObject):
         )
 
     def _area_selected(self, min_x, min_y, max_x, max_y, cutline_path=None):
-        # Start the DEM worker for geographic bounds and show its progress dialog.
+        # Start the worker for geographic bounds and show its progress dialog.
         self._restore_map_tool()
         if cutline_path is None:
             status = "Area selected."
         else:
             status = "Polygon layer selected."
         self._set_status(
-            "{} Searching USGS 3DEP and downloading available tiles...".format(status)
+            "{} Searching USGS 3DEP and downloading available data...".format(status)
         )
         try:
             output_path = self._new_output_path()
@@ -672,12 +736,12 @@ class USGSDEMPlugin(QObject):
         self.worker.cancelled.connect(self._download_cancelled)
         self.worker.cleanupWarning.connect(self._cleanup_warning)
         self.progress_dialog = DownloadProgressDialog(self.iface.mainWindow())
-        self.progress_dialog.setLabelText("Searching for DEM tiles...")
+        self.progress_dialog.setLabelText("Searching for USGS 3DEP data...")
         self.progress_dialog.setRange(0, 0)
         self.progress_dialog.close_confirmation_callback = (
             self._confirm_dialog_close
         )
-        self.progress_dialog.setWindowTitle("Downloading USGS 3DEP DEM")
+        self.progress_dialog.setWindowTitle("Downloading USGS 3DEP data")
         self.progress_dialog.setCancelButton(None)
         self.progress_dialog.setMinimumDuration(0)
         self.progress_dialog.setAutoClose(False)
@@ -693,12 +757,16 @@ class USGSDEMPlugin(QObject):
             return
 
         size_gb = size_in_bytes / self.BYTES_PER_GB
+        if self.worker.is_point_cloud:
+            size_note = "The point-cloud tiles will be saved as separate files."
+        else:
+            size_note = "The final raster may be smaller."
         answer = QMessageBox.warning(
             self.iface.mainWindow(),
-            "Large DEM Download",
+            "Large USGS 3DEP Download",
             "The selected area includes source tiles with an estimated total "
             "download size of {:.2f} GB ({} bytes). Do you want to proceed? "
-            "The final raster may be smaller.".format(size_gb, size_in_bytes),
+            "{}".format(size_gb, size_in_bytes, size_note),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -737,6 +805,32 @@ class USGSDEMPlugin(QObject):
         self._set_status("Download cancelled by user.")
 
     def _new_output_path(self):
+        product = self.dialog.elevation_product_combo.currentData()
+        product_format = DEM_PRODUCT_DETAILS[product][2]
+        if product_format.lower() in POINT_CLOUD_FORMATS:
+            output_folder = self.dialog.output_file_widget.filePath().strip()
+            if not output_folder:
+                output_folder = os.path.dirname(self._default_output_path())
+            output_folder = os.path.abspath(output_folder)
+            os.makedirs(output_folder, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            output_path = os.path.join(
+                output_folder,
+                "USGS_3DEP_LiDAR_{}_{}".format(
+                    product_format.upper(), timestamp
+                ),
+            )
+            suffix = 1
+            while os.path.exists(output_path):
+                output_path = os.path.join(
+                    output_folder,
+                    "USGS_3DEP_LiDAR_{}_{}_{}".format(
+                        product_format.upper(), timestamp, suffix
+                    ),
+                )
+                suffix += 1
+            return output_path
+
         # Preserve the configured filename and ensure it has a GeoTIFF extension.
         configured_path = self.dialog.output_file_widget.filePath().strip()
         use_default_path = not configured_path
@@ -837,13 +931,19 @@ class USGSDEMPlugin(QObject):
         self.dialog.status_label.setText(message)
 
     def _download_completed(self, output_path, output_size):
-        # Load a completed GeoTIFF into the current QGIS project.
+        # Load the completed raster or point-cloud files into the QGIS project.
+        is_point_cloud = (
+            self.worker is not None and self.worker.is_point_cloud
+        )
         self._close_progress()
         if self._download_cancelled_by_user:
             self._download_cancelled_by_user = False
             self._set_status("Download cancelled by user.")
             try:
-                os.remove(output_path)
+                if is_point_cloud:
+                    shutil.rmtree(output_path)
+                else:
+                    os.remove(output_path)
             except FileNotFoundError:
                 pass
             except OSError as error:
@@ -864,7 +964,11 @@ class USGSDEMPlugin(QObject):
             self.DEFAULT_WARNING_SIZE_GB,
             type=float,
         )
-        if warning_enabled and output_size > threshold_gb * self.BYTES_PER_GB:
+        if (
+            not is_point_cloud
+            and warning_enabled
+            and output_size > threshold_gb * self.BYTES_PER_GB
+        ):
             size_gb = output_size / self.BYTES_PER_GB
             answer = QMessageBox.warning(
                 self.iface.mainWindow(),
@@ -890,15 +994,54 @@ class USGSDEMPlugin(QObject):
                 self._set_status("Large DEM raster discarded by user.")
                 return
 
-        layer = QgsRasterLayer(output_path, os.path.basename(output_path))
-        if not layer.isValid():
-            QMessageBox.critical(
-                self.iface.mainWindow(),
-                PLUGIN_NAME,
-                "The downloaded raster could not be opened: {}".format(output_path),
+        if is_point_cloud:
+            point_cloud_paths = sorted(
+                os.path.join(output_path, filename)
+                for filename in os.listdir(output_path)
+                if os.path.splitext(filename)[1].lower() == ".laz"
             )
-            self._set_status("The downloaded raster could not be opened.")
-            return
+            if not point_cloud_paths:
+                message = (
+                    "The downloaded folder contains no LAZ point-cloud "
+                    "files: {}".format(output_path)
+                )
+                QMessageBox.critical(self.iface.mainWindow(), PLUGIN_NAME, message)
+                self._set_status("The downloaded point cloud could not be opened.")
+                return
+
+            layers = []
+            for point_cloud_path in point_cloud_paths:
+                layer = QgsPointCloudLayer(
+                    point_cloud_path,
+                    os.path.splitext(os.path.basename(point_cloud_path))[0],
+                    "pdal",
+                )
+                if not layer.isValid():
+                    QMessageBox.critical(
+                        self.iface.mainWindow(),
+                        PLUGIN_NAME,
+                        "The downloaded point cloud could not be opened: {}".format(
+                            point_cloud_path
+                        ),
+                    )
+                    self._set_status(
+                        "The downloaded point cloud could not be opened."
+                    )
+                    return
+                layers.append(layer)
+        else:
+            layer = QgsRasterLayer(output_path, os.path.basename(output_path))
+            if not layer.isValid():
+                QMessageBox.critical(
+                    self.iface.mainWindow(),
+                    PLUGIN_NAME,
+                    "The downloaded raster could not be opened: {}".format(
+                        output_path
+                    ),
+                )
+                self._set_status("The downloaded raster could not be opened.")
+                return
+            layers = [layer]
 
         project = QgsProject.instance()
         mask_node = (
@@ -907,18 +1050,31 @@ class USGSDEMPlugin(QObject):
             else None
         )
         if mask_node is None:
-            project.addMapLayer(layer)
+            for layer in layers:
+                project.addMapLayer(layer)
         else:
-            project.addMapLayer(layer, False)
+            project.addMapLayer(layers[0], False)
             parent = mask_node.parent()
-            parent.insertLayer(parent.children().index(mask_node), layer)
+            insert_index = parent.children().index(mask_node)
+            parent.insertLayer(insert_index, layers[0])
+            for layer in layers[1:]:
+                project.addMapLayer(layer, False)
+                insert_index += 1
+                parent.insertLayer(insert_index, layer)
         self._mask_layer_id = None
+        if is_point_cloud:
+            success_message = (
+                "{} LiDAR point-cloud tile(s) downloaded and added to the map."
+                .format(len(layers))
+            )
+        else:
+            success_message = "DEM downloaded and added to the map."
         self._set_status(
-            "DEM downloaded and added to the map: {}".format(output_path)
+            "{} Output: {}".format(success_message, output_path)
         )
         self.iface.messageBar().pushMessage(
             PLUGIN_NAME,
-            "DEM downloaded and added to the map.",
+            success_message,
             level=Qgis.MessageLevel.Success,
             duration=8,
         )
