@@ -337,7 +337,9 @@ class RectangleSelectionTool(QgsMapTool):
         # Initialize the map tool used to draw and select a rectangular area.
         super().__init__(canvas)
         self.canvas = canvas
-        self.rubber_band = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        self.rubber_band = QgsRubberBand(
+            canvas, QgsWkbTypes.GeometryType.PolygonGeometry
+        )
         self.rubber_band.setColor(QColor(45, 115, 210))
         self.rubber_band.setFillColor(QColor(45, 115, 210, 45))
         self.rubber_band.setWidth(2)
@@ -349,7 +351,7 @@ class RectangleSelectionTool(QgsMapTool):
             self.start_point = self.canvas.getCoordinateTransform().toMapCoordinates(
                 event.pos()
             )
-            self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+            self.rubber_band.reset(QgsWkbTypes.GeometryType.PolygonGeometry)
 
     def canvasMoveEvent(self, event):
         # Update the rubber-band rectangle as the pointer moves.
@@ -369,7 +371,7 @@ class RectangleSelectionTool(QgsMapTool):
         end_point = self.canvas.getCoordinateTransform().toMapCoordinates(event.pos())
         rectangle = QgsRectangle(self.start_point, end_point)
         self.start_point = None
-        self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+        self.rubber_band.reset(QgsWkbTypes.GeometryType.PolygonGeometry)
         if rectangle.isEmpty():
             return
 
@@ -391,7 +393,7 @@ class RectangleSelectionTool(QgsMapTool):
     def deactivate(self):
         # Clear the in-progress selection when the map tool is deactivated.
         self.start_point = None
-        self.rubber_band.reset(QgsWkbTypes.PolygonGeometry)
+        self.rubber_band.reset(QgsWkbTypes.GeometryType.PolygonGeometry)
         super().deactivate()
 
 
@@ -580,7 +582,7 @@ class USGSDEMPlugin(QObject):
             for layer in QgsProject.instance().mapLayers().values()
             if isinstance(layer, QgsVectorLayer)
             and layer.isValid()
-            and layer.geometryType() == QgsWkbTypes.PolygonGeometry
+            and layer.geometryType() == QgsWkbTypes.GeometryType.PolygonGeometry
         ]
         for layer in polygon_layers:
             combo.addItem(layer.name(), layer.id())

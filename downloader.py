@@ -3,7 +3,6 @@ import json
 import math
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import zipfile
@@ -21,7 +20,8 @@ from urllib.request import (
     Request,
 )
 
-from qgis.PyQt.QtCore import QThread, pyqtSignal # type: ignore
+from qgis.PyQt.QtCore import QProcess, QThread, pyqtSignal # type: ignore
+from qgis.core import QgsApplication # type: ignore
 
 
 LIDAR_RASTER_DATASET = (
@@ -428,30 +428,19 @@ class DEMDownloadWorker(QThread):
 
     @staticmethod
     def _pdal_executable():
-        executable = shutil.which("pdal")
-        if executable:
-            return executable
-
         executable_name = "pdal.exe" if os.name == "nt" else "pdal"
-        prefixes = (
-            os.environ.get("QGIS_PREFIX_PATH"),
-            os.environ.get("OSGEO4W_ROOT"),
+        prefix_path = os.path.abspath(QgsApplication.prefixPath())
+        candidates = (
+            os.path.join(prefix_path, "bin", executable_name),
+            os.path.abspath(
+                os.path.join(
+                    prefix_path, os.pardir, os.pardir, "bin", executable_name
+                )
+            ),
         )
-        for prefix in prefixes:
-            if not prefix:
-                continue
-            prefix_path = os.path.abspath(prefix)
-            candidates = (
-                os.path.join(prefix_path, "bin", executable_name),
-                os.path.abspath(
-                    os.path.join(
-                        prefix_path, os.pardir, os.pardir, "bin", executable_name
-                    )
-                ),
-            )
-            for candidate in candidates:
-                if os.path.isfile(candidate):
-                    return candidate
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
 
         raise RuntimeError(
             "PDAL is required to clip LiDAR data, but its command-line tool "
@@ -505,39 +494,39 @@ class DEMDownloadWorker(QThread):
         with open(pipeline_path, "w", encoding="utf-8") as pipeline_file:
             json.dump(pipeline, pipeline_file)
 
-        with open(log_path, "wb") as log_file:
-            try:
-                process = subprocess.Popen(
-                    [pdal_executable, "pipeline", pipeline_path],
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
+        process = QProcess()
+        process.setProgram(pdal_executable)
+        process.setArguments(["pipeline", pipeline_path])
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.setStandardOutputFile(log_path)
+        process.start()
+        if not process.waitForStarted():
+            raise RuntimeError(
+                "Could not start PDAL to clip LiDAR tile '{}': {}".format(
+                    os.path.basename(tile_path), process.errorString()
                 )
-            except OSError as error:
-                raise RuntimeError(
-                    "Could not start PDAL to clip LiDAR tile '{}': {}".format(
-                        os.path.basename(tile_path), error
-                    )
-                )
+            )
 
-            while process.poll() is None:
-                if self.isInterruptionRequested():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    raise RuntimeError("The download was interrupted.")
-                time.sleep(0.1)
+        while process.state() != QProcess.ProcessState.NotRunning:
+            if self.isInterruptionRequested():
+                process.terminate()
+                if not process.waitForFinished(5000):
+                    process.kill()
+                    process.waitForFinished()
+                raise RuntimeError("The download was interrupted.")
+            process.waitForFinished(100)
 
-        if process.returncode != 0:
+        if (
+            process.exitStatus() != QProcess.ExitStatus.NormalExit
+            or process.exitCode() != 0
+        ):
             with open(log_path, "rb") as log_file:
                 details = log_file.read().decode("utf-8", errors="replace").strip()
             raise RuntimeError(
                 "PDAL could not clip LiDAR tile '{}': {}".format(
                     os.path.basename(tile_path),
                     details or "process exited with code {}".format(
-                        process.returncode
+                        process.exitCode()
                     ),
                 )
             )
@@ -548,21 +537,41 @@ class DEMDownloadWorker(QThread):
                 .format(os.path.basename(tile_path))
             )
 
-        result = subprocess.run(
-            [pdal_executable, "info", "--summary", clipped_path],
-            capture_output=True,
-            text=True,
-            timeout=60,
+        process = QProcess()
+        process.setProgram(pdal_executable)
+        process.setArguments(["info", "--summary", clipped_path])
+        process.start()
+        if not process.waitForStarted():
+            raise RuntimeError(
+                "Could not start PDAL to validate clipped LiDAR tile '{}': {}"
+                .format(os.path.basename(tile_path), process.errorString())
+            )
+        if not process.waitForFinished(60000):
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.kill()
+                process.waitForFinished()
+                raise RuntimeError(
+                    "Timed out validating clipped LiDAR tile '{}'."
+                    .format(os.path.basename(tile_path))
+                )
+        stdout = bytes(process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
         )
-        if result.returncode != 0:
+        stderr = bytes(process.readAllStandardError()).decode(
+            "utf-8", errors="replace"
+        ).strip()
+        if (
+            process.exitStatus() != QProcess.ExitStatus.NormalExit
+            or process.exitCode() != 0
+        ):
             raise RuntimeError(
                 "Could not validate clipped LiDAR tile '{}': {}".format(
                     os.path.basename(tile_path),
-                    result.stderr.strip()
-                    or "PDAL exited with code {}".format(result.returncode),
+                    stderr
+                    or "PDAL exited with code {}".format(process.exitCode()),
                 )
             )
-        summary = json.loads(result.stdout).get("summary", {})
+        summary = json.loads(stdout).get("summary", {})
         metadata = summary.get("metadata")
         point_count = (
             metadata.get("count") if isinstance(metadata, dict) else None
